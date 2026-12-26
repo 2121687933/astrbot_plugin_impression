@@ -1,0 +1,80 @@
+{
+  "enabled": {
+    "description": "启用印象插件",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后不再记录、查看或注入印象。"
+  },
+  "inject_prompt": {
+    "description": "把印象注入模型提示词",
+    "type": "bool",
+    "default": true,
+    "hint": "每次对话时把当前人的印象和好感度关系放进上下文，让机器人自然记得。"
+  },
+  "agent_tools": {
+    "description": "允许机器人自主记录和查询印象",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后模型可以调用 remember_impression / lookup_impression / search_impression 自己更新、回忆和搜索印象。"
+  },
+  "inject_relation": {
+    "description": "向模型注入好感度关系",
+    "type": "bool",
+    "default": true,
+    "hint": "配合好感度联动：把关系等级、最近一次关系变化和心情写进印象上下文。关闭后只展示印象，不注入关系。"
+  },
+  "search_admin_only": {
+    "description": "印象搜索仅管理员可用",
+    "type": "bool",
+    "default": true,
+    "hint": "控制「找印象」命令和 search_impression 工具；关闭后普通成员也能搜索所有人的印象。"
+  },
+  "link_affection": {
+    "description": "联动好感度插件",
+    "type": "bool",
+    "default": true,
+    "hint": "读取同级的 astrbot_plugin_affection 数据来展示关系等级，并允许机器人调用它的调整工具。关闭后印象插件依然可以单独使用。"
+  },
+  "seed_from_affection": {
+    "description": "首次联动时从好感度导入已有印象",
+    "type": "bool",
+    "default": true,
+    "hint": "第一次启动且找到好感度存档时，把它已经记下的印象笔记搬过来；只执行一次，不覆盖已有印象。"
+  },
+  "allow_self_note": {
+    "description": "允许普通成员给自己记印象",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后，「记住印象」和删除自己的印象只有管理员能用。"
+  },
+  "list_admin_only": {
+    "description": "印象列表仅管理员可见",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后任何成员都能看所有人的印象列表。"
+  },
+  "max_notes": {
+    "description": "每人最多保留的印象笔记条数",
+    "type": "int",
+    "default": 20,
+    "hint": "范围 1–100，太多会占上下文；默认 20。"
+  },
+  "max_chars": {
+    "description": "单条印象的最大字数",
+    "type": "int",
+    "default": 120,
+    "hint": "范围 8–500，过长会自动截断。"
+  },
+  "max_tags": {
+    "description": "每人最多保留的标签数",
+    "type": "int",
+    "default": 8,
+    "hint": "范围 1–20。"
+  },
+  "list_limit": {
+    "description": "印象列表最多显示人数",
+    "type": "int",
+    "default": 15,
+    "hint": "范围 1–100。"
+  }
+}
