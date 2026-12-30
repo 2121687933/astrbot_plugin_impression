@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import os
 import re
@@ -13,6 +15,11 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
+from .impression.bootstrap import (
+    BOOTSTRAP_MARKER,
+    bootstrap_impressions,
+    read_marker,
+)
 from .impression.linkage import (
     affection_file,
     load_affection,
@@ -25,8 +32,8 @@ from .impression.store import ImpressionStore
 
 PLUGIN_NAME = "astrbot_plugin_impression"
 PLUGIN_AUTHOR = "大肥鱼"
-PLUGIN_DESC = "让机器人记住并搜索对每个人的印象与时间线，可单独使用，也能实时联动好感度插件"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_DESC = "让机器人记住对每个人的印象：首次安装自动结合近期聊天与好感度生成初始印象，支持搜索、标签、统计与时间线，可联动好感度插件"
+PLUGIN_VERSION = "2.0.0"
 
 
 def _cmd_pattern(command: str, aliases: set[str]) -> re.Pattern[str]:
@@ -44,6 +51,9 @@ LIST_RE = _cmd_pattern("印象列表", {"所有印象", "印象榜", "impression
 SYNC_RE = _cmd_pattern("印象同步", {"同步印象", "impressionsync"})
 SEARCH_RE = _cmd_pattern("找印象", {"印象搜索", "搜索印象", "impressionsearch"})
 TIMELINE_RE = _cmd_pattern("印象时间线", {"印象记录", "印象回忆", "impressiontimeline"})
+TAG_RE = _cmd_pattern("印象标签", {"标签印象", "印象标签查询", "impressiontag"})
+STATS_RE = _cmd_pattern("印象统计", {"印象状态", "印象数据", "impressionstats"})
+INIT_RE = _cmd_pattern("印象初始化", {"初始化印象", "生成印象", "impressioninit", "impressionbootstrap"})
 HELP_RE = _cmd_pattern("印象帮助", {"印象说明", "impressionhelp"})
 
 
@@ -114,7 +124,186 @@ class ImpressionPlugin(Star):
         self.data_dir = _data_root(PLUGIN_NAME)
         self.store = ImpressionStore(self.data_dir / "impressions.json")
         self.link_marker = self.data_dir / "affection_link.json"
-        self.seed_result = self._seed_from_affection_once()
+        self.bootstrap_marker = self.data_dir / BOOTSTRAP_MARKER
+        self.bootstrap_result: dict | None = None
+        self._bootstrap_task = None
+        self._bootstrap_running = False
+        self._bootstrap_needs_run = False
+        cfg = self._settings()
+        # 首次安装且启用自动初始印象时，先让 bootstrap 基于近期聊天+好感度生成档案，
+        # 避免同步搬家把所有人先写成旧笔记摘要、导致自动初始化跳过他们。
+        if (
+            cfg.enabled
+            and cfg.auto_bootstrap
+            and not self.bootstrap_marker.is_file()
+        ):
+            self.seed_result = {"skipped": "deferred_for_bootstrap"}
+            # 等 AstrBot 启动完成、模型提供商加载后再生成，避免拿到空提供商列表。
+            self._bootstrap_needs_run = True
+        else:
+            self.seed_result = self._seed_from_affection_once()
+
+    # ---------- 首次安装自动生成印象 ----------
+
+    @filter.on_astrbot_loaded()
+    async def on_astrbot_loaded(self) -> None:
+        if not self._bootstrap_needs_run:
+            return
+        self._bootstrap_needs_run = False
+        self._schedule_auto_bootstrap()
+
+    def _schedule_auto_bootstrap(self) -> None:
+        if self._bootstrap_task is not None and not self._bootstrap_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._bootstrap_needs_run = True
+            return
+        self._bootstrap_task = loop.create_task(self._auto_bootstrap())
+
+    async def _auto_bootstrap(self) -> None:
+        try:
+            await self._run_bootstrap(force=False, trigger="auto")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[印象] 首次自动生成印象失败（不影响正常使用）：%s", exc)
+        finally:
+            # 初始化完成后再从好感度补导还没被覆盖到的用户
+            try:
+                if self.seed_result.get("skipped") == "deferred_for_bootstrap":
+                    self.seed_result = self._seed_from_affection_once()
+            except Exception:
+                pass
+
+    async def _run_bootstrap(self, force: bool = False, trigger: str = "manual") -> dict:
+        cfg = self._settings()
+        if not cfg.enabled:
+            return {"ok": False, "skipped": "disabled", "created": 0}
+        if self._bootstrap_running:
+            return {"ok": False, "skipped": "running", "created": 0}
+        self._bootstrap_running = True
+        try:
+            use_llm = bool(
+                cfg.bootstrap_use_llm
+                and callable(getattr(self.context, "llm_generate", None))
+            )
+            result = await bootstrap_impressions(
+                self.store,
+                self.data_dir,
+                self._llm_profile_call if use_llm else None,
+                days=cfg.bootstrap_days,
+                max_users=cfg.bootstrap_max_users,
+                max_messages=cfg.bootstrap_max_messages,
+                max_notes=cfg.max_notes,
+                max_chars=cfg.max_chars,
+                max_tags=cfg.max_tags,
+                use_llm=use_llm,
+                marker_path=self.bootstrap_marker,
+                force=force,
+            )
+            self.bootstrap_result = result
+            if result.get("skipped") != "already_bootstrapped":
+                logger.info(
+                    "[印象] 初始印象生成完成（%s）：新增 %s 人，模型生成 %s，本地回退 %s，"
+                    "跳过已有 %s，来源用户：聊天 %s / 好感度 %s",
+                    trigger,
+                    result.get("created", 0),
+                    result.get("llm", 0),
+                    result.get("fallback", 0),
+                    result.get("skipped_existing", 0),
+                    result.get("history_users", 0),
+                    result.get("affection_users", 0),
+                )
+            return result
+        finally:
+            self._bootstrap_running = False
+
+    def _provider_id_of(self, provider) -> str:
+        if provider is None:
+            return ""
+        if isinstance(provider, dict):
+            return str(provider.get("id") or "")
+        meta = getattr(provider, "meta", None)
+        if callable(meta):
+            try:
+                meta = meta()
+            except Exception as exc:
+                logger.warning("[印象] 读取模型提供商信息失败：%s", exc)
+                meta = None
+        pid = getattr(meta, "id", "") if meta is not None else ""
+        if not pid:
+            pid = getattr(provider, "id", "")
+        if not pid:
+            conf = getattr(provider, "provider_config", None)
+            if isinstance(conf, dict):
+                pid = conf.get("id") or ""
+        return str(pid or "")
+
+    async def _bootstrap_provider_id(self):
+        cfg = self._settings()
+        if cfg.bootstrap_provider_id:
+            return cfg.bootstrap_provider_id
+        context = self.context
+        for name in ("get_using_provider_async", "get_using_provider"):
+            getter = getattr(context, name, None)
+            if not callable(getter):
+                continue
+            try:
+                provider = getter()
+                if inspect.isawaitable(provider):
+                    provider = await provider
+                pid = self._provider_id_of(provider)
+                if pid:
+                    return pid
+            except Exception as exc:
+                logger.warning("[印象] 获取当前模型提供商失败（%s）：%s", name, exc)
+        getter = getattr(context, "get_all_providers", None)
+        if callable(getter):
+            try:
+                providers = getter() or []
+                for provider in list(providers):
+                    pid = self._provider_id_of(provider)
+                    if pid:
+                        return pid
+            except Exception as exc:
+                logger.warning("[印象] 读取全部模型提供商失败：%s", exc)
+        getcfg = getattr(context, "get_config", None)
+        if callable(getcfg):
+            try:
+                conf = getcfg()
+                if inspect.isawaitable(conf):
+                    conf = await conf
+                pid = (
+                    (conf or {})
+                    .get("agent", {})
+                    .get("config", {})
+                    .get("model", {})
+                    .get("provider_id", "")
+                )
+                if pid:
+                    return str(pid)
+            except Exception as exc:
+                logger.warning("[印象] 读取默认模型配置失败：%s", exc)
+        return ""
+
+    async def _llm_profile_call(self, system_prompt: str, prompt: str) -> str:
+        provider_id = await self._bootstrap_provider_id()
+        if not provider_id:
+            raise RuntimeError("没有可用的聊天模型提供商")
+        gen = getattr(self.context, "llm_generate", None)
+        if not callable(gen):
+            raise RuntimeError("AstrBot Context 不支持 llm_generate")
+        result = gen(
+            chat_provider_id=provider_id,
+            prompt=prompt,
+            system_prompt=system_prompt,
+        )
+        if inspect.isawaitable(result):
+            result = await result
+        text = str(getattr(result, "completion_text", "") or "").strip()
+        if not text:
+            raise RuntimeError(f"模型 {provider_id} 返回空内容")
+        return text
 
     # ---------- 配置 ----------
 
@@ -140,6 +329,12 @@ class ImpressionPlugin(Star):
             max_chars=min(500, _as_int(self._raw("max_chars", 120), 120, 8)),
             max_tags=min(20, _as_int(self._raw("max_tags", 8), 8, 1)),
             list_limit=min(100, _as_int(self._raw("list_limit", 15), 15, 1)),
+            auto_bootstrap=_as_bool(self._raw("auto_bootstrap", True), True),
+            bootstrap_days=min(365, _as_int(self._raw("bootstrap_days", 14), 14, 1)),
+            bootstrap_max_users=min(100, _as_int(self._raw("bootstrap_max_users", 20), 20, 1)),
+            bootstrap_max_messages=min(200, _as_int(self._raw("bootstrap_max_messages", 20), 20, 1)),
+            bootstrap_use_llm=_as_bool(self._raw("bootstrap_use_llm", True), True),
+            bootstrap_provider_id=str(self._raw("bootstrap_provider_id", "") or "").strip(),
         )
 
     # ---------- 联动 ----------
@@ -421,6 +616,9 @@ class ImpressionPlugin(Star):
             updated = float(rec.get("updated_at", 0) or 0)
             if updated > 0:
                 lines.append("最近更新：" + time.strftime("%Y-%m-%d %H:%M", time.localtime(updated)))
+            count = int(rec.get("update_count", 0) or 0)
+            if count > 0:
+                lines.append(f"累计更新：{count} 次")
         if relation:
             lines.append(
                 f"好感度联动：Lv.{relation['level']}「{relation['title']}」· {relation['points']} 分"
@@ -498,7 +696,16 @@ class ImpressionPlugin(Star):
 
             if getattr(req, "extra_user_content_parts", None) is None:
                 req.extra_user_content_parts = []
-            req.extra_user_content_parts.append(TextPart(text=block))
+            part = TextPart(text=block)
+            marker = getattr(part, "mark_as_temp", None)
+            if callable(marker):
+                try:
+                    marked = marker()
+                    if marked is not None:
+                        part = marked
+                except Exception:
+                    pass
+            req.extra_user_content_parts.append(part)
             return
         except Exception:
             pass
@@ -510,7 +717,16 @@ class ImpressionPlugin(Star):
     @filter.on_llm_request(priority=100)
     async def on_llm_request(self, event: AstrMessageEvent, req):
         cfg = self._settings()
-        if not cfg.enabled or not cfg.inject_prompt:
+        if not cfg.enabled:
+            return
+        if (
+            cfg.auto_bootstrap
+            and self._bootstrap_needs_run
+            and not self.bootstrap_marker.is_file()
+        ):
+            self._bootstrap_needs_run = False
+            self._schedule_auto_bootstrap()
+        if not cfg.inject_prompt:
             return
         uid = self._uid(event)
         if not uid:
@@ -712,6 +928,25 @@ class ImpressionPlugin(Star):
         event.stop_event()
         raw = self._match_args(TIMELINE_RE, event)
         async for line in self._impl_timeline(event, raw):
+            yield line
+
+    @filter.regex(TAG_RE.pattern)
+    async def cmd_tag(self, event: AstrMessageEvent):
+        event.stop_event()
+        raw = self._match_args(TAG_RE, event)
+        async for line in self._impl_tag(event, raw):
+            yield line
+
+    @filter.regex(STATS_RE.pattern)
+    async def cmd_stats(self, event: AstrMessageEvent):
+        event.stop_event()
+        async for line in self._impl_stats(event):
+            yield line
+
+    @filter.regex(INIT_RE.pattern)
+    async def cmd_init(self, event: AstrMessageEvent):
+        event.stop_event()
+        async for line in self._impl_init(event):
             yield line
 
     @filter.regex(HELP_RE.pattern)
@@ -951,6 +1186,7 @@ class ImpressionPlugin(Star):
                 "manual": "手动",
                 "admin": "管理员",
                 "affection": "好感度",
+                "init": "首次初始化",
             }
             lines.append(f"共 {len(notes)} 条印象记录：")
             ordered = sorted(
@@ -977,6 +1213,111 @@ class ImpressionPlugin(Star):
             )
         yield event.plain_result("\n".join(lines))
 
+    async def _impl_tag(self, event: AstrMessageEvent, raw: str):
+        cfg = self._settings()
+        if not cfg.enabled:
+            yield event.plain_result("印象功能关掉了")
+            return
+        if cfg.list_admin_only and not self._is_admin(event):
+            yield event.plain_result("印象标签查询只有管理员能看")
+            return
+        tag = str(raw or "").strip().lstrip("#＃").strip()
+        if not tag:
+            yield event.plain_result("用法：印象标签 <标签>")
+            return
+        rows = self.store.find_by_tag(tag, cfg.list_limit)
+        if not rows:
+            yield event.plain_result(f"没有找到带「{tag}」标签的印象。")
+            return
+        lines = [f"【印象标签】#{tag}：找到 {len(rows)} 人"]
+        for i, row in enumerate(rows, 1):
+            summary = row.get("summary") or "（暂无概述）"
+            if len(summary) > 40:
+                summary = summary[:40] + "…"
+            lines.append(f"{i}. {row['name']}（{row['uid']}）：{summary}")
+        yield event.plain_result("\n".join(lines))
+
+    async def _impl_stats(self, event: AstrMessageEvent):
+        cfg = self._settings()
+        if not cfg.enabled:
+            yield event.plain_result("印象功能关掉了")
+            return
+        if cfg.list_admin_only and not self._is_admin(event):
+            yield event.plain_result("印象统计只有管理员能看")
+            return
+        stats = self.store.stats()
+        marker = read_marker(self.data_dir)
+        lines = [
+            "【印象统计】",
+            f"已记住人数：{stats.get('users', 0)} 人",
+            f"印象笔记：{stats.get('notes', 0)} 条，标签 {stats.get('tags', 0)} 个",
+        ]
+        sources = stats.get("sources") or {}
+        if sources:
+            names = {
+                "llm": "机器人自主",
+                "manual": "手动",
+                "admin": "管理员",
+                "affection": "好感度",
+                "init": "首次初始化",
+            }
+            parts = [f"{names.get(k, k)} {v} 条" for k, v in sorted(sources.items(), key=lambda kv: -kv[1])]
+            lines.append("来源分布：" + "、".join(parts))
+        latest = float(stats.get("latest_updated_at", 0) or 0)
+        if latest > 0:
+            lines.append("最近更新：" + time.strftime("%Y-%m-%d %H:%M", time.localtime(latest)))
+        if marker is not None:
+            lines.append(
+                f"首次初始化：已完成（新增 {marker.get('created', 0)} 人，"
+                f"模型 {marker.get('llm', 0)} / 本地回退 {marker.get('fallback', 0)}）"
+            )
+        elif cfg.auto_bootstrap:
+            lines.append("首次初始化：等待生成")
+        else:
+            lines.append("首次初始化：关闭自动生成")
+        lines.append(
+            f"联动好感度：{'开启' if cfg.link_affection else '关闭'}；"
+            f"自动注入：{'开启' if cfg.inject_prompt else '关闭'}；"
+            f"自主工具：{'开启' if cfg.agent_tools else '关闭'}"
+        )
+        yield event.plain_result("\n".join(lines))
+
+    async def _impl_init(self, event: AstrMessageEvent):
+        cfg = self._settings()
+        if not cfg.enabled:
+            yield event.plain_result("印象功能关掉了")
+            return
+        if not self._is_admin(event):
+            yield event.plain_result("印象初始化只有管理员能用")
+            return
+        if self._bootstrap_running or (
+            self._bootstrap_task is not None and not self._bootstrap_task.done()
+        ):
+            yield event.plain_result("正在生成初始印象，请稍等片刻，完成后用「印象统计」查看。")
+            return
+        try:
+            result = await self._run_bootstrap(force=True, trigger="manual")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[印象] 手动初始化失败：%s", exc)
+            yield event.plain_result("生成初始印象失败了，稍后再试")
+            return
+        if result.get("skipped") == "disabled":
+            yield event.plain_result("印象功能关掉了")
+            return
+        if result.get("skipped") == "no_source":
+            yield event.plain_result("没有找到可用的聊天记录或好感度数据，暂时无法生成初始印象。")
+            return
+        text = (
+            f"初始印象生成完成：新增 {result.get('created', 0)} 人"
+            f"（模型生成 {result.get('llm', 0)}，本地回退 {result.get('fallback', 0)}），"
+            f"跳过已有印象 {result.get('skipped_existing', 0)} 人。\n"
+            f"数据来源：近期聊天 {result.get('history_users', 0)} 人、"
+            f"好感度 {result.get('affection_users', 0)} 人。"
+        )
+        if result.get("errors"):
+            text += f"\n部分模型生成失败，已使用本地回退（{len(result['errors'])} 条）。"
+        yield event.plain_result(text)
+
     async def _impl_help(self, event: AstrMessageEvent):
         text = (
             "【印象插件】\n"
@@ -985,11 +1326,14 @@ class ImpressionPlugin(Star):
             "设置印象 <@人/QQ号/昵称> <内容> —— 管理员设置某人的印象\n"
             "忘掉印象 [@人/QQ号/昵称] —— 删除印象（删别人需要管理员）\n"
             "印象列表 —— 管理员查看所有印象\n"
+            "印象标签 <标签> —— 按标签查看有哪些人的印象\n"
+            "印象统计 —— 查看印象数量、来源和初始化状态（管理员）\n"
+            "印象初始化 —— 管理员立即根据近期聊天和好感度补全缺失的初始印象\n"
             "印象同步 —— 管理员从好感度插件补导缺失的印象并合并新笔记\n"
             "找印象 <关键词> —— 按关键词搜索所有人的印象（默认仅管理员）\n"
             "印象时间线 [@人/QQ号/昵称] —— 查看某人的全部印象记录和时间\n"
             "印象帮助 —— 这条说明\n"
-            "命令前面的 / 可以省略。机器人也会在聊天中自己记住关于你的新印象；"
-            "和好感度插件的联动可以在配置里开关，关掉也能单独使用。"
+            "命令前面的 / 可以省略。首次安装时会自动根据近期聊天记录和好感度生成初始印象；"
+            "机器人也会在聊天中自己记住关于你的新印象；和好感度插件的联动可以在配置里开关，关掉也能单独使用。"
         )
         yield event.plain_result(text)
