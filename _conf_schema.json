@@ -51,7 +51,43 @@
     "description": "印象列表仅管理员可见",
     "type": "bool",
     "default": true,
-    "hint": "关闭后任何成员都能看所有人的印象列表。"
+    "hint": "关闭后任何成员都能看所有人的印象列表；「印象标签」「印象统计」也受此开关控制。"
+  },
+  "auto_bootstrap": {
+    "description": "首次安装自动生成初始印象",
+    "type": "bool",
+    "default": true,
+    "hint": "检测到插件还没有初始化标记时，在后台读取近期聊天记录和好感度，为每个还没有印象的人生成一份初始印象；只执行一次，已有印象不会被覆盖。"
+  },
+  "bootstrap_days": {
+    "description": "初始化读取最近几天的聊天记录",
+    "type": "int",
+    "default": 14,
+    "hint": "范围 1–365，只读扫描 AstrBot 的 data_v4.db 聊天历史；默认 14 天。"
+  },
+  "bootstrap_max_users": {
+    "description": "首次初始化最多生成多少人",
+    "type": "int",
+    "default": 20,
+    "hint": "范围 1–100，按最近活跃排序；默认 20。"
+  },
+  "bootstrap_max_messages": {
+    "description": "每人初始化时最多参考几条聊天",
+    "type": "int",
+    "default": 20,
+    "hint": "范围 1–200，只保留最近的片段送入模型；默认 20。"
+  },
+  "bootstrap_use_llm": {
+    "description": "初始化时调用模型生成印象",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭或模型不可用时，会自动回退为基于聊天片段和好感度的本地规则摘要，不会失败。"
+  },
+  "bootstrap_provider_id": {
+    "description": "初始化使用的模型 Provider ID",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用当前默认聊天模型；如果初始化时模型不可用，可在这里填写具体 Provider ID。"
   },
   "max_notes": {
     "description": "每人最多保留的印象笔记条数",
