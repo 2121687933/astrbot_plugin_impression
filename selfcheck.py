@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -41,6 +44,16 @@ def main() -> int:
         sync_from_affection,
     )
     from impression.store import ImpressionStore, clean_notes, clean_text, merge_tags, parse_tags
+    from impression.bootstrap import (
+        bootstrap_impressions,
+        build_profile_prompt,
+        clean_message_snippet,
+        extract_message_text,
+        fallback_profile,
+        parse_profile_response,
+        read_marker,
+        scan_recent_history,
+    )
 
     # ---------- 文本工具 ----------
     check("clean_text 去空白", clean_text("  喜欢   猫  ") == "喜欢 猫")
@@ -172,6 +185,9 @@ def main() -> int:
             (300, 7, "特别亲密"),
             (450, 8, "心意相通"),
             (650, 9, "命中注定"),
+            (900, 10, "此生唯一"),
+            (1250, 11, "灵魂伴侣"),
+            (1700, 12, "永恒羁绊"),
             (-1, -1, "别扭"),
             (-15, -1, "别扭"),
             (-16, -2, "冷淡"),
@@ -180,6 +196,10 @@ def main() -> int:
             (-150, -3, "讨厌"),
             (-151, -4, "仇视"),
             (-400, -4, "仇视"),
+            (-401, -5, "憎恨"),
+            (-800, -5, "憎恨"),
+            (-801, -6, "不共戴天"),
+            (-1600, -6, "不共戴天"),
         ]
         for pts, lv, title in cases:
             got = relation_title(pts)
@@ -341,6 +361,197 @@ def main() -> int:
         check("merged_record 无本地记录时生成临时视图", overlay is not None and overlay.get("overlay") is True)
         check("merged_record 关闭联动时返回原记录", merged_record(None, "10006", data) is None)
 
+        # ---------- v2.0.0：存储扩展 / 自动初始化 ----------
+        stored = store.seed_profile(
+            "10010",
+            "小新",
+            "新来的朋友",
+            tags=["新朋友"],
+            notes=[{"text": "第一次来", "at": 1.0}],
+            source="init",
+            now=5000.0,
+        )
+        seeded_new = store.get("10010")
+        check(
+            "seed_profile 创建初始印象",
+            stored is True and seeded_new is not None and seeded_new["summary"] == "新来的朋友",
+            str(seeded_new),
+        )
+        check(
+            "seed_profile 标记首次初始化来源",
+            seeded_new is not None and seeded_new["notes"][0]["source"] == "init",
+            str(seeded_new),
+        )
+        check(
+            "seed_profile 不覆盖已有印象",
+            store.seed_profile("10010", "小新", "覆盖内容", now=6000.0) is False
+            and store.get("10010")["summary"] == "新来的朋友",
+        )
+        check(
+            "find_by_tag 按标签查找",
+            [r["uid"] for r in store.find_by_tag("新朋友")] == ["10010"],
+            str(store.find_by_tag("新朋友")),
+        )
+        store_stats = store.stats()
+        check(
+            "stats 统计人数与来源",
+            store_stats.get("users", 0) >= 1 and store_stats.get("sources", {}).get("init", 0) >= 1,
+            str(store_stats),
+        )
+
+        check(
+            "extract_message_text 去前缀和注入块",
+            extract_message_text(
+                "[2026-12-30 周三 16:00:00] 小明(ID:123): 你好\n<affection_context>x</affection_context>"
+            )
+            == "你好",
+        )
+        check("clean_message_snippet 过滤指令", clean_message_snippet("  /印象  ") == "")
+        parsed = parse_profile_response(
+            '```json\n{"summary":"喜欢猫","tags":["温柔"],"notes":["养了一只猫"]}\n```'
+        )
+        check(
+            "parse_profile_response 解析 JSON",
+            parsed is not None
+            and parsed["summary"] == "喜欢猫"
+            and parsed["tags"] == ["温柔"]
+            and parsed["notes"][0]["text"] == "养了一只猫",
+            str(parsed),
+        )
+        check("parse_profile_response 无效返回 None", parse_profile_response("not json") is None)
+
+        relation_view = {"points": 40, "level": 3, "title": "朋友"}
+        fallback = fallback_profile("小明", ["喜欢猫"], relation_view, [], now=1000.0)
+        check(
+            "fallback_profile 包含聊天与关系",
+            "喜欢猫" in fallback["summary"] and "朋友" in fallback["tags"],
+            str(fallback),
+        )
+        check(
+            "fallback_profile 笔记标记 init",
+            fallback["notes"] and fallback["notes"][0]["source"] == "init",
+            str(fallback),
+        )
+        sys_prompt, user_prompt = build_profile_prompt(
+            "小明", "123", ["喜欢猫"], relation_view, []
+        )
+        check(
+            "build_profile_prompt 包含人物与片段",
+            "小明" in user_prompt and "喜欢猫" in user_prompt and "summary" in sys_prompt,
+        )
+
+        boot_root = root / "boot"
+        boot_data = boot_root / "plugin_data" / "astrbot_plugin_impression"
+        boot_data.mkdir(parents=True)
+        boot_aff = boot_root / "plugin_data" / "astrbot_plugin_affection"
+        boot_aff.mkdir(parents=True)
+        (boot_aff / "affection.json").write_text(
+            json.dumps(
+                {
+                    "users": {
+                        "30001": {
+                            "name": "阿青",
+                            "points": 42,
+                            "agent_notes": [{"note": "喜欢猫", "at": 1.0}],
+                        }
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        con = sqlite3.connect(boot_root / "data_v4.db")
+        con.execute(
+            "CREATE TABLE platform_message_history "
+            "(sender_id TEXT, sender_name TEXT, content TEXT, created_at TEXT)"
+        )
+        con.executemany(
+            "INSERT INTO platform_message_history VALUES (?,?,?,?)",
+            [
+                ("30001", "阿青", f"[{now_iso}] 阿青(ID:30001): 喜欢猫", now_iso),
+                ("30001", "阿青", "/印象", now_iso),
+                ("bot", "bot", "你好", now_iso),
+                ("30002", "阿白", f"[{now_iso}] 阿白(ID:30002): 今天很开心", now_iso),
+                ("30003", "旧用户", f"[2020-01-01 00:00:00] 旧用户(ID:30003): 旧消息", "2020-01-01 00:00:00"),
+            ],
+        )
+        con.commit()
+        con.close()
+        scanned = scan_recent_history(boot_root / "data_v4.db", days=14, max_messages=20)
+        check(
+            "scan_recent_history 只读近期有效消息",
+            set(scanned) == {"30001", "30002"}
+            and scanned["30001"]["messages"] == ["喜欢猫"],
+            str(scanned),
+        )
+
+        boot_store = ImpressionStore(boot_data / "impressions.json")
+        llm_calls: list[str] = []
+
+        async def fake_llm(system_prompt, prompt):
+            llm_calls.append(prompt)
+            if "阿青" in prompt:
+                return '{"summary":"喜欢猫的新朋友","tags":["温柔"],"notes":["喜欢猫"]}'
+            raise RuntimeError("llm down")
+
+        boot_result = asyncio.run(
+            bootstrap_impressions(
+                boot_store,
+                boot_data,
+                fake_llm,
+                days=14,
+                max_users=10,
+                max_messages=10,
+                use_llm=True,
+                now=time.time(),
+            )
+        )
+        check(
+            "bootstrap_impressions 首次生成且模型失败回退",
+            boot_result.get("ok") is True
+            and boot_result.get("created") == 2
+            and boot_result.get("llm") == 1
+            and boot_result.get("fallback") == 1,
+            str(boot_result),
+        )
+        boot_seed = boot_store.get("30001")
+        check(
+            "bootstrap 写入模型生成的初始印象",
+            boot_seed is not None
+            and boot_seed["summary"] == "喜欢猫的新朋友"
+            and boot_seed["notes"][0]["source"] == "init",
+            str(boot_seed),
+        )
+        check("bootstrap 写入初始化标记", (boot_data / "bootstrap.json").is_file())
+        second_boot = asyncio.run(
+            bootstrap_impressions(boot_store, boot_data, None, now=time.time())
+        )
+        check(
+            "bootstrap 第二次启动跳过",
+            second_boot.get("skipped") == "already_bootstrapped" and second_boot.get("created") == 0,
+            str(second_boot),
+        )
+        marker = read_marker(boot_data)
+        check("read_marker 能读取标记", marker is not None and marker.get("created") == 2, str(marker))
+        forced = asyncio.run(
+            bootstrap_impressions(boot_store, boot_data, None, force=True, now=time.time())
+        )
+        check(
+            "bootstrap 强制补全不覆盖已有",
+            forced.get("created") == 0 and forced.get("skipped_existing") == 2,
+            str(forced),
+        )
+        empty_data = root / "empty" / "plugin_data" / "astrbot_plugin_impression"
+        empty_data.mkdir(parents=True)
+        empty_store = ImpressionStore(empty_data / "impressions.json")
+        no_source = asyncio.run(bootstrap_impressions(empty_store, empty_data, now=time.time()))
+        check(
+            "bootstrap 无数据源不写标记",
+            no_source.get("skipped") == "no_source"
+            and not (empty_data / "bootstrap.json").exists(),
+            str(no_source),
+        )
         # ---------- 时间比较 ----------
         check("时间戳可比较", time.time() > 0)
 
