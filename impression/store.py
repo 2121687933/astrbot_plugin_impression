@@ -255,24 +255,93 @@ class ImpressionStore:
                     text = str(item.get("text") or "").strip() if isinstance(item, dict) else str(item or "").strip()
                     if text and q in text.casefold() and text not in matches:
                         matches.append(text)
-                haystack = " ".join([str(uid), name, summary, " ".join(tags), *[
-                    str(item.get("text") or "") if isinstance(item, dict) else str(item or "")
-                    for item in notes
-                ]]).casefold()
-                if q in haystack or matches:
-                    rows.append(
-                        {
-                            "uid": str(uid),
-                            "name": name,
-                            "summary": summary,
-                            "tags": tags,
-                            "updated_at": float(rec.get("updated_at", 0) or 0),
-                            "note_count": len(notes),
-                            "matches": matches[:3],
-                        }
-                    )
+                score = 0
+                if q == str(uid).casefold() or q == name.casefold():
+                    score += 100
+                elif q in name.casefold():
+                    score += 60
+                if any(q == tag.casefold() for tag in tags):
+                    score += 50
+                elif any(q in tag.casefold() for tag in tags):
+                    score += 40
+                if q in summary.casefold():
+                    score += 30
+                if matches:
+                    score += 10 + min(20, len(matches) * 2)
+                if score <= 0:
+                    continue
+                rows.append(
+                    {
+                        "uid": str(uid),
+                        "name": name,
+                        "summary": summary,
+                        "tags": tags,
+                        "updated_at": float(rec.get("updated_at", 0) or 0),
+                        "note_count": len(notes),
+                        "matches": matches[:3],
+                        "score": score,
+                    }
+                )
+            rows.sort(key=lambda r: (-r["score"], -r["updated_at"], r["name"]))
+            return rows[:limit]
+
+    def find_by_tag(self, tag: str, limit: int = 15) -> list[dict]:
+        """按标签查人，标签比较忽略大小写和开头的 #。"""
+        q = str(tag or "").strip().lstrip("#＃").strip().casefold()
+        if not q:
+            return []
+        limit = max(1, min(100, int(limit or 15)))
+        with self._lock:
+            rows = []
+            for uid, rec in self.users.items():
+                if not isinstance(rec, dict):
+                    continue
+                self._normalize(rec)
+                tags = [str(t) for t in rec.get("tags") or []]
+                if not any(q == t.casefold() for t in tags):
+                    continue
+                rows.append(
+                    {
+                        "uid": str(uid),
+                        "name": str(rec.get("name") or uid),
+                        "summary": str(rec.get("summary") or ""),
+                        "tags": tags,
+                        "updated_at": float(rec.get("updated_at", 0) or 0),
+                        "note_count": len(rec.get("notes") or []),
+                    }
+                )
             rows.sort(key=lambda r: (-r["updated_at"], r["name"]))
             return rows[:limit]
+
+    def stats(self) -> dict:
+        """统计印象档案：人数、笔记、标签、来源分布和最近更新时间。"""
+        with self._lock:
+            users = 0
+            notes = 0
+            tags: set[str] = set()
+            sources: dict[str, int] = {}
+            latest = 0.0
+            for rec in self.users.values():
+                if not isinstance(rec, dict):
+                    continue
+                self._normalize(rec)
+                users += 1
+                note_rows = list(rec.get("notes") or [])
+                notes += len(note_rows)
+                for tag in rec.get("tags") or []:
+                    if str(tag).strip():
+                        tags.add(str(tag).strip().casefold())
+                for item in note_rows:
+                    src = str(item.get("source") or "unknown") if isinstance(item, dict) else "unknown"
+                    sources[src] = sources.get(src, 0) + 1
+                latest = max(latest, float(rec.get("updated_at", 0) or 0))
+            return {
+                "users": users,
+                "notes": notes,
+                "tags": len(tags),
+                "sources": sources,
+                "latest_updated_at": latest,
+            }
 
     def count(self) -> int:
         with self._lock:
@@ -351,6 +420,48 @@ class ImpressionStore:
                 "name": name or key,
                 "summary": cleaned[-1]["text"],
                 "tags": parse_tags([], max_tags),
+                "notes": cleaned,
+                "created_at": created,
+                "updated_at": updated,
+                "update_count": len(cleaned),
+            }
+            self._save()
+            return True
+
+    def seed_profile(
+        self,
+        uid: str,
+        name: str,
+        summary: str,
+        tags=None,
+        notes: list | None = None,
+        source: str = "init",
+        now: float | None = None,
+        max_notes: int = 20,
+        max_chars: int = 120,
+        max_tags: int = 8,
+    ) -> bool:
+        """为还没有印象的人写入一份初始档案（不覆盖已有记录）。"""
+        now = time.time() if now is None else float(now)
+        text = clean_text(summary, max_chars)
+        key = str(uid)
+        cleaned = clean_notes(notes or [], source=source, max_chars=max_chars, max_notes=max_notes)
+        if not text and not cleaned:
+            return False
+        if not text:
+            text = cleaned[-1]["text"]
+        if not cleaned:
+            cleaned = [{"text": text, "at": now, "source": str(source or "")}]
+        with self._lock:
+            if key in self.users:
+                return False
+            stamps = [item["at"] for item in cleaned if item["at"] > 0]
+            created = min(stamps) if stamps else now
+            updated = max(stamps) if stamps else now
+            self.users[key] = {
+                "name": name or key,
+                "summary": text,
+                "tags": parse_tags(tags, max_tags),
                 "notes": cleaned,
                 "created_at": created,
                 "updated_at": updated,
