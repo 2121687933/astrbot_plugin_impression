@@ -6,9 +6,11 @@ import asyncio
 import importlib
 import json
 import re
+import sqlite3
 import sys
 import tempfile
 import types
+from datetime import datetime, timezone
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -147,6 +149,12 @@ def build_stubs(tmp_root: Path):
 
             return deco
 
+        def on_astrbot_loaded(self, *args, **kwargs):
+            def deco(func):
+                return func
+
+            return deco
+
     event_mod.AstrMessageEvent = AstrMessageEvent
     event_mod.filter = _Filter()
 
@@ -158,7 +166,15 @@ def build_stubs(tmp_root: Path):
             self.context = context
 
     class Context:
-        pass
+        async def get_using_provider_async(self, umo=None):
+            meta = types.SimpleNamespace(id="test-provider")
+            return types.SimpleNamespace(meta=lambda: meta)
+
+        async def llm_generate(self, **kwargs):
+            state["llm_calls"] = state.get("llm_calls", 0) + 1
+            return types.SimpleNamespace(
+                completion_text='{"summary":"模型生成的初始印象","tags":["新朋友"],"notes":["第一次来聊天"]}'
+            )
 
     class StarTools:
         @staticmethod
@@ -187,6 +203,11 @@ def build_stubs(tmp_root: Path):
     class TextPart:
         def __init__(self, text=""):
             self.text = text
+            self.temp = False
+
+        def mark_as_temp(self):
+            self.temp = True
+            return self
 
     agent_msg_mod.TextPart = TextPart
 
@@ -291,11 +312,11 @@ async def main_async() -> int:
         if registered:
             args, _kwargs, cls = registered[0]
             check("插件名正确", args[0] == PLUGIN_NAME, str(args[0]))
-            check("版本号为 1.1.0", args[3] == "1.1.0", str(args[3]))
+            check("版本号为 2.0.0", args[3] == "2.0.0", str(args[3]))
             check("插件类名正确", cls.__name__ == "ImpressionPlugin", cls.__name__)
 
         patterns = [p for p, _f in mods["REGEX_FILTERS"]]
-        check("注册了 9 个命令正则", len(patterns) == 9, str(len(patterns)))
+        check("注册了 12 个命令正则", len(patterns) == 12, str(len(patterns)))
         expected_words = {
             "印象", "impression", "看印象",
             "记住印象", "添加印象", "记印象", "impressionset",
@@ -305,6 +326,9 @@ async def main_async() -> int:
             "印象同步", "同步印象", "impressionsync",
             "找印象", "印象搜索", "搜索印象", "impressionsearch",
             "印象时间线", "印象记录", "印象回忆", "impressiontimeline",
+            "印象标签", "标签印象", "印象标签查询", "impressiontag",
+            "印象统计", "印象状态", "印象数据", "impressionstats",
+            "印象初始化", "初始化印象", "生成印象", "impressioninit", "impressionbootstrap",
             "印象帮助", "印象说明", "impressionhelp",
         }
         check(
@@ -333,7 +357,7 @@ async def main_async() -> int:
         )
 
         # ---------- 初始化 + 首次联动导入 ----------
-        plugin = cls(mods["astrbot.api.star"].Context(), {"enabled": True})
+        plugin = cls(mods["astrbot.api.star"].Context(), {"enabled": True, "auto_bootstrap": False})
         check("数据目录仅在插件数据目录", plugin.data_dir == root / "plugin_data" / PLUGIN_NAME, str(plugin.data_dir))
         check("首次联动导入好感度笔记", plugin.store.get("10001") is not None)
         seeded = plugin.store.get("10001")
@@ -344,7 +368,7 @@ async def main_async() -> int:
         marker_data = json.loads(plugin.link_marker.read_text(encoding="utf-8"))
         check("标记统计导入 1 人", marker_data.get("imported") == 1, str(marker_data))
 
-        plugin2 = cls(mods["astrbot.api.star"].Context(), {"enabled": True})
+        plugin2 = cls(mods["astrbot.api.star"].Context(), {"enabled": True, "auto_bootstrap": False})
         check("第二次启动不重复导入", plugin2.store.get("10001") is not None and plugin2.link_marker.is_file())
 
         # ---------- 查看 / 记住 / 设置 / 删除 ----------
@@ -514,7 +538,22 @@ async def main_async() -> int:
         out, _ = await run_command(mods, plugin, ev, "印象帮助")
         check(
             "帮助列出所有命令",
-            all(k in out for k in ("印象", "记住印象", "设置印象", "忘掉印象", "印象列表", "印象同步", "找印象", "印象时间线")),
+            all(
+                k in out
+                for k in (
+                    "印象",
+                    "记住印象",
+                    "设置印象",
+                    "忘掉印象",
+                    "印象列表",
+                    "印象同步",
+                    "印象标签",
+                    "印象统计",
+                    "印象初始化",
+                    "找印象",
+                    "印象时间线",
+                )
+            ),
         )
 
         # ---------- 提示词注入 ----------
@@ -526,6 +565,12 @@ async def main_async() -> int:
         check("注入包含印象概述", "觉得对方很真诚" in injected, injected)
         check("注入包含好感度关系", "好感度插件里" in injected and "Lv.3" in injected and "朋友" in injected, injected)
         check("注入包含自主工具说明", "remember_impression" in injected and "adjust_affection" in injected, injected)
+        check(
+            "注入内容标记为临时不写入历史",
+            bool(req.extra_user_content_parts)
+            and all(getattr(p, "temp", False) for p in req.extra_user_content_parts),
+            str(req.extra_user_content_parts),
+        )
 
         plugin.config["inject_relation"] = False
         req_no_rel = types.SimpleNamespace(extra_user_content_parts=[])
@@ -594,7 +639,10 @@ async def main_async() -> int:
         # ---------- 单独使用（没有好感度插件） ----------
         standalone_root = root / "standalone"
         mods["state"]["root"] = standalone_root
-        standalone = cls(mods["astrbot.api.star"].Context(), {"enabled": True, "link_affection": True})
+        standalone = cls(
+            mods["astrbot.api.star"].Context(),
+            {"enabled": True, "link_affection": True, "auto_bootstrap": False},
+        )
         check("单独使用时没有联动标记", not standalone.link_marker.exists())
         ev = AstrMessageEvent(message_str="记住印象 喜欢安静的夜晚 #独立", sender="20001", sender_name="独立用户")
         out, _ = await run_command(mods, standalone, ev, "记住印象 喜欢安静的夜晚 #独立")
@@ -607,6 +655,66 @@ async def main_async() -> int:
         await mods["LLM_FILTERS"][0](standalone, AstrMessageEvent(message_str="你好", sender="20001", sender_name="独立用户"), req3)
         injected = "\n".join(getattr(p, "text", "") for p in req3.extra_user_content_parts)
         check("单独使用时提示词正常注入", "喜欢安静的夜晚" in injected and "好感度插件里" not in injected, injected)
+
+        # ---------- v2.0.0：新增命令 ----------
+        ev = AstrMessageEvent(message_str="印象标签 认真", sender="10002", admin=False)
+        out, matched = await run_command(mods, plugin, ev, "印象标签 认真")
+        check("普通成员默认不能用印象标签", matched and "只有管理员能看" in out, out)
+        ev = AstrMessageEvent(message_str="印象标签 认真", sender="10002", admin=True)
+        out, matched = await run_command(mods, plugin, ev, "印象标签 认真")
+        check("管理员能按标签查印象", matched and "【印象标签】" in out and "阿杰" in out, out)
+        ev = AstrMessageEvent(message_str="印象标签 不存在", sender="10002", admin=True)
+        out, _ = await run_command(mods, plugin, ev, "印象标签 不存在")
+        check("印象标签无结果提示", "没有找到" in out, out)
+
+        ev = AstrMessageEvent(message_str="印象统计", sender="10002", admin=False)
+        out, matched = await run_command(mods, plugin, ev, "印象统计")
+        check("普通成员默认不能用印象统计", matched and "只有管理员能看" in out, out)
+        ev = AstrMessageEvent(message_str="印象统计", sender="10002", admin=True)
+        out, matched = await run_command(mods, plugin, ev, "印象统计")
+        check("管理员能查看印象统计", matched and "【印象统计】" in out and "已记住人数" in out, out)
+
+        ev = AstrMessageEvent(message_str="印象初始化", sender="10002", admin=False)
+        out, matched = await run_command(mods, plugin, ev, "印象初始化")
+        check("普通成员不能印象初始化", matched and "只有管理员能用" in out, out)
+        ev = AstrMessageEvent(message_str="印象初始化", sender="10002", admin=True)
+        out, matched = await run_command(mods, plugin, ev, "印象初始化")
+        check("管理员能补全初始印象", matched and "初始印象生成完成" in out, out)
+
+        # ---------- v2.0.0：首次安装自动后台生成初始印象 ----------
+        boot_root = root / "boot"
+        (boot_root / "plugin_data" / "astrbot_plugin_affection").mkdir(parents=True)
+        (boot_root / "plugin_data" / "astrbot_plugin_impression").mkdir(parents=True)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        con = sqlite3.connect(boot_root / "data_v4.db")
+        con.execute(
+            "CREATE TABLE platform_message_history "
+            "(sender_id TEXT, sender_name TEXT, content TEXT, created_at TEXT)"
+        )
+        con.execute(
+            "INSERT INTO platform_message_history VALUES (?,?,?,?)",
+            ("30001", "阿青", f"[{now_iso}] 阿青(ID:30001): 喜欢猫", now_iso),
+        )
+        con.commit()
+        con.close()
+        mods["state"]["root"] = boot_root
+        mods["state"]["llm_calls"] = 0
+        boot_plugin = cls(
+            mods["astrbot.api.star"].Context(),
+            {"enabled": True, "auto_bootstrap": True, "bootstrap_provider_id": "test-provider"},
+        )
+        if boot_plugin._bootstrap_task is None:
+            await boot_plugin.on_astrbot_loaded()
+        if boot_plugin._bootstrap_task is not None:
+            await boot_plugin._bootstrap_task
+        boot_rec = boot_plugin.store.get("30001")
+        check(
+            "首次安装自动生成初始印象",
+            boot_rec is not None and boot_rec["summary"] == "模型生成的初始印象",
+            str(boot_rec),
+        )
+        check("首次自动初始化调用模型", mods["state"].get("llm_calls", 0) >= 1, str(mods["state"]))
+        check("自动初始化标记已写入", boot_plugin.bootstrap_marker.is_file())
 
         # 恢复默认根目录，避免影响临时清理
         mods["state"]["root"] = root
